@@ -80,7 +80,7 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-preprod"
           docker load -i novaservices.tar
           docker tag novaservices:ci "$image:$GITHUB_SHA"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -117,7 +117,7 @@ jobs:
           SSH_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}-preprod"
           digest=${IMAGE#"$expected_image"@}
           [[ "$IMAGE" == "$expected_image@$digest" && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           [[ "$VERSION" =~ ^[0-9a-f]{40}$ && "$APP_PORT" =~ ^[1-9][0-9]{0,4}$ ]]
