@@ -1,39 +1,134 @@
-name: CI
+name: CI/CD
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Référence GHCR publiée avec digest
+        type: string
+        required: true
+      version:
+        description: SHA du commit correspondant à l’image
+        type: string
+        required: true
+      simulate_failure:
+        description: Simuler un contrôle de version en échec
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
   tests:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - name: Recuperer le code
-        uses: actions/checkout@v4
-
-      - name: Installer Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Installer les dependances
+      - name: Installer les dépendances
         run: python -m pip install -r requirements.txt
-
       - name: Lancer les tests
         run: python -m pytest -q
-      - name: Build image
-        run: docker build -t application-tp:ci .
-
-      - name: Start container
-        run: docker run -d --name app -p 8080:8000 application-tp:ci
-
-      - name: Wait for /health
+      - name: Construire et vérifier l'image
         run: |
-          for i in $(seq 1 30); do
-            curl -fs http://localhost:8080/health && exit 0
+          docker build --build-arg "APP_VERSION=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t novaservices:ci .
+          docker run -d --name novaservices-ci -p 127.0.0.1:8080:8000 novaservices:ci
+          trap 'docker logs novaservices-ci; docker rm -f novaservices-ci' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 2 http://localhost:8080/health &&
+              curl -fsS --max-time 2 http://localhost:8080/version |
+                jq -e --arg version "$GITHUB_SHA" '.version == $version'; then
+              exit 0
+            fi
             sleep 1
           done
-          docker logs app
           exit 1
+      - name: Exporter l'image validée
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save novaservices:ci -o novaservices.tar
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: novaservices-image
+          path: novaservices.tar
+          retention-days: 1
+
+  publish:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: novaservices-image
+      - name: Publier l'image validée
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load -i novaservices.tar
+          docker tag novaservices:ci "$image:$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$GITHUB_SHA"
+          digest_ref=$(docker image inspect "$image:$GITHUB_SHA" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+            awk -v prefix="$image@" 'index($0, prefix) == 1 {print; exit}')
+          [[ "$digest_ref" =~ @sha256:[0-9a-f]{64}$ ]]
+          echo "image=$digest_ref" >> "$GITHUB_OUTPUT"
+          printf 'Image publiée\n\n- Tag `%s`\n- Digest `%s`\n' "$image:$GITHUB_SHA" "$digest_ref" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: publish
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      vars.PREPROD_ENABLED == 'true' &&
+      (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch')
+    runs-on: ${{ vars.PREPROD_RUNNER || 'ubuntu-latest' }}
+    environment: preproduction
+    concurrency:
+      group: novaservices-preproduction
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Déployer l’image validée sur la VM
+        env:
+          IMAGE: ${{ needs.publish.outputs.image || inputs.image }}
+          VERSION: ${{ inputs.version || github.sha }}
+          SIMULATE: ${{ inputs.simulate_failure && 'true' || 'false' }}
+          VM_HOST: ${{ vars.VM_HOST }}
+          VM_USER: ${{ vars.VM_USER }}
+          VM_SSH_PORT: ${{ vars.VM_SSH_PORT || '22' }}
+          APP_PORT: ${{ vars.APP_PORT || '8080' }}
+          SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest=${IMAGE#"$expected_image"@}
+          [[ "$IMAGE" == "$expected_image@$digest" && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$VERSION" =~ ^[0-9a-f]{40}$ && "$APP_PORT" =~ ^[1-9][0-9]{0,4}$ ]]
+          [[ "$VM_SSH_PORT" =~ ^[1-9][0-9]{0,4}$ && "$VM_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$VM_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && -n "$SSH_KEY" && -n "$SSH_KNOWN_HOSTS" ]]
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh -T -i "$ssh_dir/key" -p "$VM_SSH_PORT" -l "$VM_USER" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            "$VM_HOST" bash -s -- "$IMAGE" "$VERSION" "$APP_PORT" "$SIMULATE" < deploy.sh
