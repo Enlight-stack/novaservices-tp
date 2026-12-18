@@ -7,6 +7,7 @@ TICKETS = [
     {"id": 1, "titre": "Imprimante en panne", "statut": "ouvert"},
     {"id": 2, "titre": "Accès VPN impossible", "statut": "en cours"},
     {"id": 3, "titre": "Mot de passe oublié", "statut": "résolu"},
+    {"id": 4, "titre": "Poste de travail à configurer", "statut": "ouvert"},
 ]
 
 
