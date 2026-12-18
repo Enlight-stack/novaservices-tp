@@ -99,11 +99,21 @@ jobs:
       (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ vars.PREPROD_RUNNER || 'ubuntu-latest' }}
     environment: preproduction
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: novaservices-preproduction
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+      - name: Connecter le runner au réseau Tailscale
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:novaservices-ci
+          ping: ${{ vars.VM_HOST }}
       - name: Déployer l’image validée sur la VM
         env:
           IMAGE: ${{ needs.publish.outputs.image || inputs.image }}
