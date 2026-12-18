@@ -13,8 +13,9 @@ def test_tickets():
     data = response.get_json()
     assert response.status_code == 200
     assert isinstance(data, list)
-    assert len(data) == 3
+    assert len(data) == 4
     assert data[0]["titre"] == "Imprimante en panne"
+    assert data[3] == {"id": 4, "titre": "Poste de travail à configurer", "statut": "ouvert"}
 
 
 def test_route_inexistante():
